@@ -54,8 +54,8 @@ class CVMParser:
                 return pd.DataFrame()
 
         # Codes we want
-        # DRE: 3.01 (Rev), 3.05 (EBIT), 3.11 (Net Inc), 3.99 (EPS)
-        dre_codes = ['3.01', '3.05', '3.09', '3.10', '3.11', '3.99']
+        # DRE: 3.01 (Rev), 3.05 (EBIT), 3.06 (Financial result), 3.11 (Net Inc), 3.99 (EPS)
+        dre_codes = ['3.01', '3.05', '3.06', '3.09', '3.10', '3.11', '3.99']
         df_dre = read_and_filter("DRE_con", dre_codes)
 
         # BPP/BPA: 1 (Asset), 1.01 (Cash), 2.01.04 (Debt CP), 2.02.01 (Debt LP), 2.03 (Equity)
@@ -103,11 +103,13 @@ class CVMParser:
             
             if subset.empty: return None
             
-            # Deduplicate by (company, date), keeping the period that starts earlier (YTD)
+            # Deduplicate by (company, date, account), keeping the period that starts
+            # earlier (YTD). CD_CONTA stays in the key so multi-line metrics (capex,
+            # dividends) keep their distinct sub-accounts to be summed below.
             if {'CD_CVM', 'DT_FIM_EXERC', 'DENOM_CIA', 'DT_INI_EXERC'}.issubset(subset.columns):
                 subset['DT_INI_EXERC'] = pd.to_datetime(subset['DT_INI_EXERC'], errors='coerce')
                 subset = subset.sort_values('DT_INI_EXERC').drop_duplicates(
-                    subset=['CD_CVM', 'DT_FIM_EXERC', 'DENOM_CIA'], keep='first'
+                    subset=['CD_CVM', 'DT_FIM_EXERC', 'DENOM_CIA', 'CD_CONTA'], keep='first'
                 )
 
             # Scale
@@ -143,18 +145,65 @@ class CVMParser:
         metrics_dfs.append(extract_metric(df_dre, '3.99.01.01', 'eps', exact=True))
 
         metrics_dfs.append(extract_metric(df_bpa, '1', 'total_assets', exact=True))
-        metrics_dfs.append(extract_metric(df_bpa, '1.01', 'cash', exact=True))
+        # Caixa para dívida líquida = Caixa e Equivalentes (1.01.01) + Aplicações
+        # Financeiras de curto prazo (1.01.02). NÃO usar 1.01 (Ativo Circulante),
+        # que infla o caixa e mascara a dívida líquida.
+        metrics_dfs.append(extract_metric(df_bpa, '1.01.01', 'cash_equiv', exact=True))
+        metrics_dfs.append(extract_metric(df_bpa, '1.01.02', 'short_invest', exact=True))
         
         metrics_dfs.append(extract_metric(df_bpp, '2.03', 'equity', exact=True))
         
         # Debt: Sum of CP and LP
         # We can extract them separately and sum later, or extract combined here?
         # Let's extract separate.
-        metrics_dfs.append(extract_metric(df_bpp, '2.01.04', 'debt_cp')) # Starts with
-        metrics_dfs.append(extract_metric(df_bpp, '2.02.01', 'debt_lp')) # Starts with
+        # exact (conta-pai já é o subtotal de empréstimos+debêntures+arrendamento);
+        # startswith somaria as contas-filhas e DOBRARIA a dívida.
+        metrics_dfs.append(extract_metric(df_bpp, '2.01.04', 'debt_cp', exact=True))
+        metrics_dfs.append(extract_metric(df_bpp, '2.02.01', 'debt_lp', exact=True))
         
         # Dividends from DFC
         metrics_dfs.append(extract_metric(df_dfc, None, 'dividends_paid', use_text_grep='Dividendos|Juros sobre'))
+
+        # Cash flow: FCO (6.01) and Capex (investing outflows for fixed/intangible assets).
+        # Gate ZERO do cérebro B3 — caixa é o primeiro filtro de fumaça.
+        metrics_dfs.append(extract_metric(df_dfc, '6.01', 'fco', exact=True))
+
+        # Capex = linhas da seção de investimento (6.02.*) ligadas a ativo
+        # imobilizado/intangível/contratual/transmissão, EXCLUINDO M&A, alienações,
+        # aplicações financeiras e afins. Os rótulos (DS_CONTA) variam muito entre
+        # empresas — daí o casamento por palavra-chave em vez de código fixo.
+        capex_include = r'imobilizado|intang|contratu|transmiss'
+        # 'mobiliári' (e não 'mobili') p/ não casar com iMOBILIzado
+        capex_exclude = (
+            r'financeir|mobiliári|combina|neg[óo]cio|participa|m[úu]tuo|dividend|'
+            r'resgate|aliena|venda|recebiment|adquirid|convers|reestrutura'
+        )
+        if not df_dfc.empty and 'DS_CONTA' in df_dfc.columns:
+            ds = df_dfc['DS_CONTA'].astype(str)
+            df_capex = df_dfc[
+                df_dfc['CD_CONTA'].str.startswith('6.02')
+                & ds.str.contains(capex_include, case=False, na=False)
+                & ~ds.str.contains(capex_exclude, case=False, na=False)
+            ].copy()
+            metrics_dfs.append(extract_metric(df_capex, None, 'capex', use_text_grep=r'.'))
+
+        # Balance-sheet detail for the radar (PL tangível, capital de giro)
+        metrics_dfs.append(extract_metric(df_bpa, '1.02.04', 'intangible', exact=True))
+        metrics_dfs.append(extract_metric(df_bpa, '1.01.03', 'receivables', exact=True))
+        metrics_dfs.append(extract_metric(df_bpa, '1.01.04', 'inventory', exact=True))
+
+        # Income-statement detail (insumo para o lucro recorrente)
+        metrics_dfs.append(extract_metric(df_dre, '3.06', 'financial_result', exact=True))
+
+        # D&A (add-back na seção operacional 6.01.*) → habilita EBITDA = EBIT + D&A
+        if not df_dfc.empty and 'DS_CONTA' in df_dfc.columns:
+            ds_op = df_dfc['DS_CONTA'].astype(str)
+            df_dna = df_dfc[
+                df_dfc['CD_CONTA'].str.startswith('6.01')
+                & ds_op.str.contains(r'deprecia|amortiza|exaust', case=False, na=False)
+                & ~ds_op.str.contains(r'ágio|agio', case=False, na=False)
+            ].copy()
+            metrics_dfs.append(extract_metric(df_dna, None, 'dna', use_text_grep=r'.'))
 
         if not df_capital.empty:
             for col in [
@@ -239,11 +288,20 @@ class CVMParser:
             'net_income',
             'eps',
             'total_assets',
+            'cash_equiv',
+            'short_invest',
             'cash',
             'equity',
             'debt_cp',
             'debt_lp',
             'dividends_paid',
+            'fco',
+            'capex',
+            'dna',
+            'intangible',
+            'receivables',
+            'inventory',
+            'financial_result',
             'gross_debt',
             'net_debt',
         ]
@@ -256,10 +314,20 @@ class CVMParser:
         if 'DT_FIM_EXERC' in base_df.columns:
             base_df['DT_FIM_EXERC'] = base_df['DT_FIM_EXERC'].dt.strftime('%Y-%m-%d')
         
+        # Ensure new columns exist even when a statement file is missing
+        for c in ['fco', 'capex', 'dna', 'intangible', 'receivables', 'inventory',
+                  'financial_result', 'cash_equiv', 'short_invest']:
+            if c not in base_df.columns:
+                base_df[c] = 0
+
         # Calculate derived
+        base_df['cash'] = base_df['cash_equiv'] + base_df['short_invest']
         base_df['gross_debt'] = base_df['debt_cp'] + base_df['debt_lp']
         base_df['net_debt'] = base_df['gross_debt'] - base_df['cash']
-        
+        # Gate ZERO inputs: free cash flow (capex já é negativo) e PL tangível
+        base_df['fcf'] = base_df['fco'] + base_df['capex']
+        base_df['tangible_equity'] = base_df['equity'] - base_df['intangible']
+
         # Add metadata
         base_df['doc_type'] = doc_type
         

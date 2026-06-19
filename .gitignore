@@ -18,3 +18,8 @@ web/.env*
 http_cache.sqlite
 cache/
 *.log
+
+# Dados brutos da CVM (baixados pelo run_cerebro.py) e artefatos gerados
+data/cvm/
+/cerebro_report.md
+/cerebro_metrics.csv
